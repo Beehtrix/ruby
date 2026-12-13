@@ -1383,6 +1383,11 @@ func (r *mReader) readSubclass() object.Value {
 	o := &RObject{class: cls, ivars: map[string]object.Value{}}
 	r.register(o)
 	o.builtin = r.readValue()
+	// range_init freezes only a Range whose class is exactly Range; the Range
+	// a subclass instance wraps was frozen by readRange and must not stay so.
+	if rng, ok := o.builtin.(*object.Range); ok {
+		rng.Frozen = false
+	}
 	return o
 }
 
@@ -1402,6 +1407,9 @@ func (r *mReader) readRange() object.Value {
 			rng.Hi = val
 		}
 	}
+	// range.c range_loader ends in range_init, which freezes a plain Range;
+	// readSubclass wraps this in an unfrozen RObject for a Range subclass.
+	rng.Frozen = true
 	return rng
 }
 
@@ -1620,10 +1628,13 @@ func (r *mReader) freezeValue(v object.Value) object.Value {
 		return v
 	}
 	switch x := v.(type) {
-	case *object.String:
-		x.Frozen = true
+	case *object.String, *object.Array, *object.Hash, *object.Range:
+		freezeWrapped(x)
 	case *RObject:
 		x.frozen = true
+		// A String/Array/Hash/Range subclass instance shares one frozen flag
+		// with its wrapped builtin in MRI, as Object#freeze does here.
+		freezeWrapped(x.builtin)
 	case *Regexp:
 		x.frozen = true
 	}

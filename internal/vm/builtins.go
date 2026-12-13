@@ -327,8 +327,17 @@ func (vm *VM) bootstrap() {
 			o.Frozen = true
 		case *object.Hash:
 			o.Frozen = true
+		case *object.Range:
+			// Reached only by a #dup copy: every other Range is born frozen.
+			o.Frozen = true
 		case *RObject:
 			o.frozen = true
+			// An instance of a String/Array/Hash/Range subclass is ONE object in
+			// MRI, so rb_obj_freeze sets the flag that the value class's own
+			// mutators test (rb_check_frozen). Here callNative hands those
+			// mutators the wrapped value, so the wrapped value is frozen too:
+			// without it `S.new("a").freeze << "b"` appended.
+			freezeWrapped(o.builtin)
 			// Freezing an object also freezes an already-materialised singleton
 			// class, matching MRI (a lazily-created one stays unfrozen until used).
 			if o.singleton != nil {
@@ -3218,6 +3227,9 @@ func (vm *VM) bootstrap() {
 			lo, hi := args[0], args[1]
 			r := vm.newRange(lo, hi, len(args) == 3 && args[2].Truthy(), true)
 			if recv := self.(*RClass); recv != vm.cRange {
+				// range_init freezes only CLASS_OF(range) == rb_cRange; Range
+				// natives see this wrapped value as self (callNative).
+				r.Frozen = false
 				return &RObject{class: recv, ivars: map[string]object.Value{}, builtin: r}
 			}
 			return r
@@ -5683,21 +5695,34 @@ func (vm *VM) bootstrap() {
 	// Range.instance_method(:include?)), so it must share the same method entry.
 	defineBuiltinSecondName(vm.cRange, "member?", "include?")
 	// Range#initialize(begin, end, exclude_end = false) is the private initializer
-	// behind Range.new. On an already-constructed Range — a raw *object.Range
-	// literal / Range.new result, which is frozen — it raises FrozenError; on a
-	// freshly Range.allocate'd instance (an unfrozen RObject) it fills in the
-	// bounds. It enforces arity 2..3 (ArgumentError otherwise) and the same
-	// comparable-endpoints check as Range.new (a nil #<=> — e.g. two plain
-	// Objects — is an ArgumentError "bad value for range").
+	// behind Range.new, ported from range.c range_initialize → range_modify →
+	// range_init. range_modify raises FrozenError on a frozen receiver (every
+	// Range literal and Range.new result) and NameError "'initialize' called
+	// twice" on an unfrozen one that already has bounds (a #dup copy, a
+	// clone(freeze: false), an initialized subclass instance). On a freshly
+	// Range.allocate'd instance it fills in the bounds, then freezes the receiver
+	// when its class is exactly Range — range_init's `CLASS_OF(range) ==
+	// rb_cRange` — so a subclass instance stays unfrozen. It enforces arity
+	// 2..3 and the comparable-endpoints check of Range.new.
 	vm.cRange.defineArgc("initialize", -1, func(vm *VM, self object.Value, args []object.Value, _ *Proc) object.Value {
-		if _, raw := self.(*object.Range); raw || isFrozen(self) {
+		if isFrozen(self) {
 			vm.raiseFrozen(self)
+		}
+		ro, fresh := self.(*RObject)
+		if !fresh || ro.builtin != nil {
+			raise("NameError", "'initialize' called twice")
 		}
 		if len(args) < 2 || len(args) > 3 {
 			raise("ArgumentError", "wrong number of arguments (given %d, expected 2..3)", len(args))
 		}
 		lo, hi := args[0], args[1]
-		self.(*RObject).builtin = vm.newRange(lo, hi, len(args) == 3 && args[2].Truthy(), true)
+		rng := vm.newRange(lo, hi, len(args) == 3 && args[2].Truthy(), true)
+		// callNative hands Range natives the wrapped Range of a subclass instance
+		// as self, so its flag must say "not frozen" too, or a second initialize
+		// on it would read FrozenError instead of NameError.
+		rng.Frozen = ro.class == vm.cRange
+		ro.frozen = rng.Frozen
+		ro.builtin = rng
 		return object.NilV
 	})
 	vm.setInstanceVisibility(vm.cRange, "initialize", visPrivate)
@@ -8256,11 +8281,11 @@ func (vm *VM) deletedAffixLen(s *object.String, arg object.Value, suffix bool) i
 }
 
 // checkFrozen raises FrozenError when a mutator is applied to a frozen string,
-// stamping the string as the exception's #receiver (as MRI).
+// stamping the string -- or the String subclass instance wrapping it -- as the
+// exception's #receiver (as MRI).
 func (vm *VM) checkFrozen(s *object.String) {
 	if s.Frozen {
-		vm.raiseWithIvars("FrozenError", "can't modify frozen String: "+s.Inspect(),
-			map[string]object.Value{"@receiver": s})
+		vm.raiseFrozen(s)
 	}
 }
 
@@ -11370,6 +11395,21 @@ func (vm *VM) cloneSingleton(src, dst object.Value) {
 	vm.extSingletons[dst] = ns
 }
 
+// freezeWrapped sets the frozen flag of a subclass instance's wrapped value,
+// the flag its value class's mutators read. Any other value is left alone.
+func freezeWrapped(v object.Value) {
+	switch x := v.(type) {
+	case *object.String:
+		x.Frozen = true
+	case *object.Array:
+		x.Frozen = true
+	case *object.Hash:
+		x.Frozen = true
+	case *object.Range:
+		x.Frozen = true
+	}
+}
+
 func dupValue(v object.Value) object.Value {
 	switch x := v.(type) {
 	case *object.String:
@@ -11389,12 +11429,26 @@ func dupValue(v object.Value) object.Value {
 			h.Set(k, val)
 		}
 		return h
+	case *object.Range:
+		// rb_obj_dup copies the struct but not the frozen flag:
+		// (1..2).dup.frozen? is false on MRI 4.0.10.
+		cp := *x
+		cp.Frozen = false
+		return &cp
 	case *RObject:
 		ivars := make(map[string]object.Value, len(x.ivars))
 		for k, val := range x.ivars {
 			ivars[k] = val
 		}
 		dup := &RObject{class: x.class, ivars: ivars}
+		// A String/Array/Hash/Range subclass instance carries its value in
+		// builtin. rb_obj_dup copies that value (unfrozen, like every dup), so
+		// the copy must hold its own: leaving builtin nil made every later
+		// String/Array/Hash native on the copy fail with a Go interface
+		// conversion, and an R#dup lost its bounds.
+		if !object.IsNil(x.builtin) {
+			dup.builtin = dupValue(x.builtin)
+		}
 		// Preserve instance-variable insertion order so the copy's
 		// #instance_variables (and #inspect) match the original's ordering.
 		if x.ivarOrder != nil {
@@ -11440,6 +11494,8 @@ func isFrozen(v object.Value) bool {
 	case *object.Array:
 		return x.Frozen
 	case *object.Hash:
+		return x.Frozen
+	case *object.Range:
 		return x.Frozen
 	case *Regexp:
 		return x.frozen
@@ -11516,6 +11572,8 @@ func explicitlyFrozen(v object.Value) bool {
 		return x.Frozen
 	case *object.Hash:
 		return x.Frozen
+	case *object.Range:
+		return x.Frozen
 	case *Regexp:
 		return x.frozen
 	case *Set:
@@ -11556,6 +11614,13 @@ func (vm *VM) checkHashFrozen(h *object.Hash) {
 // raiseFrozen raises FrozenError for a modification attempt on a frozen object,
 // mirroring MRI's "can't modify frozen <class>: <inspect>" message.
 func (vm *VM) raiseFrozen(self object.Value) {
+	// A native running on a subclass instance's wrapped value refuses the
+	// INSTANCE in MRI (it is one object): the message names the subclass and
+	// FrozenError#receiver is the instance. The identity test makes a stale
+	// nativeWrapper harmless: a wrapped value belongs to one wrapper only.
+	if w := vm.nativeWrapper; w != nil && w.builtin == self {
+		self = w
+	}
 	vm.raiseWithIvars("FrozenError",
 		"can't modify frozen "+vm.classPath(vm.classOf(self))+": "+vm.inspectStr(self),
 		map[string]object.Value{"@receiver": self})
