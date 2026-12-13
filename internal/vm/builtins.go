@@ -1377,6 +1377,11 @@ func (vm *VM) bootstrap() {
 			}
 		}
 		v := args[0]
+		// rb_Hash (object.c) tests RARRAY_LEN on any T_ARRAY, so an empty
+		// Array SUBCLASS instance is {} too: Hash(A[]) is {} on ruby 4.0.5.
+		if a, ok := asArray(v); ok && len(a.Elems) == 0 {
+			return object.NewHash()
+		}
 		if vm.respondsToDynamic(v, "to_hash") {
 			r := vm.send(v, "to_hash", nil, nil)
 			// A Hash-subclass result is returned as is, as rb_check_hash_type does.
@@ -2756,7 +2761,19 @@ func (vm *VM) bootstrap() {
 	})
 	// -@ returns a frozen copy (self when already frozen); +@ returns a mutable copy
 	// (self when already mutable), matching MRI's String#-@ / #+@.
-	vm.cString.defineArgc("-@", 0, func(_ *VM, self object.Value, _ []object.Value, _ *Proc) object.Value {
+	vm.cString.defineArgc("-@", 0, func(vm *VM, self object.Value, _ []object.Value, _ *Proc) object.Value {
+		// A subclass instance is not BARE_STRING_P, so str_uminus dups it when
+		// unfrozen (rb_str_dup keeps the class) and rb_fstring then freezes that
+		// string in place and returns IT, not the table entry. So -S.new("a") is
+		// a frozen S, and -frozen_s is frozen_s itself (ruby 4.0.5).
+		if w := vm.nativeWrapper; w != nil && w.builtin == self {
+			if w.frozen {
+				return w
+			}
+			cp := self.(*object.String).Dup()
+			cp.Frozen = true
+			return &RObject{class: w.class, ivars: map[string]object.Value{}, builtin: cp, frozen: true}
+		}
 		// string.c v3_4_0 str_uminus is
 		//     if (!BARE_STRING_P(str) && !rb_obj_frozen_p(str)) str = rb_str_dup(str);
 		//     return rb_fstring(str);
@@ -5635,11 +5652,12 @@ func (vm *VM) bootstrap() {
 	})
 	vm.cRange.defineArgc("first", -1, func(vm *VM, self object.Value, args []object.Value, _ *Proc) object.Value {
 		r := self.(*object.Range)
+		// MRI 4.0.5 range.c:1419 range_first refuses a beginless range before
+		// looking at argc, so first(n) raises the same RangeError as #first.
+		if object.IsNil(r.Lo) {
+			raise("RangeError", "cannot get the first element of beginless range")
+		}
 		if len(args) == 0 {
-			// Bare #first is the begin — but a beginless range has no first element.
-			if object.IsNil(r.Lo) {
-				raise("RangeError", "cannot get the first element of beginless range")
-			}
 			return r.Lo
 		}
 		// The count is coerced with #to_int (so a Float truncates and a mock_int
@@ -5899,7 +5917,7 @@ func (vm *VM) bootstrap() {
 		if _, isNil := r.Hi.(object.Nil); isNil {
 			lo, ok := r.Lo.(object.Integer)
 			if !ok {
-				raise("TypeError", "can't iterate from %s", r.Lo.Inspect())
+				raise("TypeError", "can't iterate from %s", vm.classOf(r.Lo).name)
 			}
 			out := make([]object.Value, n)
 			for i := range out {
@@ -5953,7 +5971,8 @@ func (vm *VM) bootstrap() {
 					vm.callBlock(blk, []object.Value{cur})
 				}
 			}
-			raise("TypeError", "can't iterate from %s", r.Lo.Inspect())
+			// MRI range.c:1186 names the begin's class (rb_obj_classname).
+			raise("TypeError", "can't iterate from %s", vm.classOf(r.Lo).name)
 		}
 		for _, e := range vm.rangeElemsV(r) {
 			vm.callBlock(blk, []object.Value{e})
@@ -11457,6 +11476,15 @@ func dupValue(v object.Value) object.Value {
 		cp := *x
 		cp.Frozen = false
 		return &cp
+	case *Regexp:
+		// rb_obj_dup allocates a new Regexp (rb_reg_init_copy fills it), and
+		// the copy is not frozen: /ab/.dup.frozen? is false on ruby 4.0.5.
+		// Answering the literal itself made `/ab/.dup.extend(M)` a FrozenError
+		// and `r.dup.equal?(r)` true. The compiled pattern is immutable, so
+		// the copy may share it.
+		cp := *x
+		cp.frozen = false
+		return &cp
 	case *RObject:
 		ivars := make(map[string]object.Value, len(x.ivars))
 		for k, val := range x.ivars {
@@ -12224,7 +12252,7 @@ func (vm *VM) rangeFirstN(r *object.Range, n int) []object.Value {
 			}
 			return out
 		}
-		raise("TypeError", "can't iterate from %s", r.Lo.Inspect())
+		raise("TypeError", "can't iterate from %s", vm.classOf(r.Lo).name)
 	}
 	elems := vm.rangeElemsV(r)
 	m := clampCount(int64(n), len(elems))

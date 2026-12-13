@@ -317,7 +317,24 @@ func (vm *VM) formatNamedArgs(args []object.Value) *format.NamedArgs {
 	if len(args) != 1 {
 		return nil
 	}
-	h, ok := args[0].(*object.Hash)
+	// sprintf.c GETNAMEARG → get_hash → rb_check_hash_type: a Hash subclass
+	// instance is a Hash, and any other operand is converted through #to_hash
+	// (whose result may itself be a subclass instance). Only an operand that
+	// answers neither raises "one hash required".
+	h, ok := asHash(args[0])
+	// respondsToConversion, not respondsToDynamic: a BasicObject operand has no
+	// #respond_to?, and rb_check_funcall falls back to the plain lookup then.
+	if !ok && vm.respondsToConversion(args[0], "to_hash") {
+		res := vm.send(args[0], "to_hash", nil, nil)
+		h, ok = asHash(res)
+		// rb_check_convert_type: nil means "not convertible" (→ one hash
+		// required), any other non-Hash result is a broken #to_hash.
+		if !ok && !object.IsNil(res) {
+			name := vm.classOf(args[0]).name
+			raise("TypeError", "can't convert %s to Hash (%s#to_hash gives %s)",
+				name, name, vm.classOf(res).name)
+		}
+	}
 	if !ok {
 		return nil
 	}

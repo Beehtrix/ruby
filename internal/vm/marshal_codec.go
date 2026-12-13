@@ -701,6 +701,35 @@ func (d *mDumper) writeObject(o *RObject) {
 	// String/Range/...) dumps as 'C' — the class name followed by the wrapped
 	// built-in value. Any instance variables are carried by an outer 'I' wrapper,
 	// as MRI does for objects whose payload type has no inline ivar slot.
+	// A Range subclass is the exception: Range dumps through its marshal compat
+	// dumper (range_dumper, range.c), which copies the receiver's generic ivars
+	// onto a fresh object, then sets excl/begin/end — and w_object writes that
+	// object as 'o' under the REAL class name. So `Marshal.dump(R.new(1, 2))` is
+	// "o:\x06R\b:\texclF:\nbegini\x06:\bendi\a", never a 'C' container. The
+	// copied generic ivars are not among the 'o' fields: w_object sees them as
+	// the compat object's generic ivars and writes them in an outer 'I' list
+	// after the body (measured on ruby 4.0.5: "Io:\x06R\b…\x06:\t@tag:\x06x").
+	if rng, ok := o.builtin.(*object.Range); ok {
+		names := o.liveIvarNames()
+		if len(names) > 0 {
+			d.buf = append(d.buf, 'I')
+		}
+		d.writeExtended(o)
+		d.buf = append(d.buf, 'o')
+		d.writeSymbol(o.class.name)
+		d.writeLong(3)
+		d.writeSymbol("excl")
+		d.writeValue(object.Bool(rng.Exclusive))
+		d.writeSymbol("begin")
+		d.writeValue(rng.Lo)
+		d.writeSymbol("end")
+		d.writeValue(rng.Hi)
+		if len(names) > 0 {
+			d.writeLong(len(names))
+			d.writeIvarPairs(names, o.ivars)
+		}
+		return
+	}
 	if o.builtin != nil {
 		// The payload is the same Ruby object as its wrapper, so its encoding ivar
 		// belongs to the container's ONE ivar list — not to a nested 'I' wrapper of
@@ -1309,7 +1338,10 @@ func (r *mReader) readObj() object.Value {
 	if className == "Range" {
 		return r.readRange()
 	}
-	cls := r.vm.marshalClass(className)
+	cls := r.vm.marshalPathClass(className)
+	if r.vm.isRangeSubclass(cls) {
+		return r.readRangeSubclass(cls)
+	}
 	if !r.vm.marshalPlainObjectClass(cls) {
 		raise("ArgumentError", "dump format error")
 	}
@@ -1360,7 +1392,10 @@ func (r *mReader) readExtended() object.Value {
 	modName := r.readSymbol()
 	mod := r.vm.marshalClass(modName)
 	base, _ := r.readObject()
-	r.vm.send(base, "extend", []object.Value{mod}, nil)
+	// rb_extend_object, not Object#extend: no frozen check (under freeze: true
+	// the base is already frozen here, while MRI extends before r_leave
+	// freezes it) and no `extended` hook, as marshal.c's extmod path.
+	r.vm.extendObject(base, mod)
 	return base
 }
 
@@ -1369,7 +1404,7 @@ func (r *mReader) readExtended() object.Value {
 // is registered before the payload so the link ids match the dump side.
 func (r *mReader) readSubclass() object.Value {
 	className := r.readSymbol()
-	cls := r.vm.marshalClass(className)
+	cls := r.vm.marshalPathClass(className)
 	// 'C:Hash' wrapping a Hash payload is MRI's carrier for a compare_by_identity
 	// Hash of the plain Hash class (not a user subclass): rebuild the Hash itself
 	// and re-apply compare_by_identity, sharing the container's single object id.
@@ -1382,40 +1417,93 @@ func (r *mReader) readSubclass() object.Value {
 	}
 	o := &RObject{class: cls, ivars: map[string]object.Value{}}
 	r.register(o)
+	// A Range payload keeps the frozen flag readRange gave it: MRI's
+	// TYPE_UCLASS only swaps the klass of the Range range_loader already froze,
+	// so Marshal.load("\x04\bC:\x06Ro:\nRange…") is a FROZEN R on ruby 4.0.5.
+	// (MRI's own dumper never writes that form — a Range subclass dumps as 'o'.)
 	o.builtin = r.readValue()
-	// range_init freezes only a Range whose class is exactly Range; the Range
-	// a subclass instance wraps was frozen by readRange and must not stay so.
-	if rng, ok := o.builtin.(*object.Range); ok {
-		rng.Frozen = false
+	if rng, ok := o.builtin.(*object.Range); ok && rng.Frozen {
+		o.frozen = true
 	}
 	return o
 }
 
 func (r *mReader) readRange() object.Value {
-	rng := &object.Range{}
+	rng := &object.Range{Lo: object.NilV, Hi: object.NilV}
 	r.register(rng)
+	// range_init freezes a plain Range; readSubclass wraps this in an
+	// unfrozen RObject for a Range subclass.
+	if r.readRangeFields(rng) {
+		rng.Frozen = true
+	}
+	return rng
+}
+
+// readRangeFields reads the variables of a dumped Range body into rng the way
+// MRI 4.0.5 range.c range_loader (range.c:2396-2412) does: the body is a plain
+// Object whose ivars begin/end/excl are read back with rb_ivar_get — so an
+// absent one is nil, never a Go nil that would crash the first method to
+// touch it — and every other variable belongs to that temporary Object and is
+// dropped with it. range_init (range.c:48-65), with its "bad value for range"
+// check, runs only when excl is not nil; it reports whether it ran, since only
+// range_init freezes a plain Range.
+func (r *mReader) readRangeFields(rng *object.Range) bool {
+	excl, lo, hi := object.Value(object.NilV), object.Value(object.NilV), object.Value(object.NilV)
 	n := r.long()
 	for i := 0; i < n; i++ {
 		name := r.readSymbol()
 		val := r.readValue()
 		switch name {
 		case "excl":
-			rng.Exclusive = val.Truthy()
+			excl = val
 		case "begin":
-			rng.Lo = val
+			lo = val
 		case "end":
-			rng.Hi = val
+			hi = val
 		}
 	}
-	// range.c range_loader ends in range_init, which freezes a plain Range;
-	// readSubclass wraps this in an unfrozen RObject for a Range subclass.
-	rng.Frozen = true
-	return rng
+	// Without excl, range_init never runs: the Range keeps the nil..nil
+	// it was allocated with, whatever begin/end the body carried.
+	if object.IsNil(excl) {
+		return false
+	}
+	_, loInt := lo.(object.Integer)
+	_, hiInt := hi.(object.Integer)
+	if !(loInt && hiInt) && !object.IsNil(lo) && !object.IsNil(hi) &&
+		object.IsNil(r.vm.send(lo, "<=>", []object.Value{hi}, nil)) {
+		raise("ArgumentError", "bad value for range")
+	}
+	rng.Lo, rng.Hi = lo, hi
+	rng.Exclusive = excl.Truthy()
+	return true
+}
+
+// isRangeSubclass reports whether cls is a strict subclass of Range.
+func (vm *VM) isRangeSubclass(cls *RClass) bool {
+	for _, a := range vm.ancestors(cls)[1:] {
+		if a.name == "Range" {
+			return true
+		}
+	}
+	return false
+}
+
+// readRangeSubclass reads the 'o' body MRI's range_dumper writes for a Range
+// subclass instance (see writeObject): range_loader takes excl/begin/end back
+// out (readRangeFields); the instance's own variables travel in the 'I'
+// wrapper, not in this body. The result is one Ruby object — an unfrozen
+// RObject wrapping the Range, as readSubclass builds.
+func (r *mReader) readRangeSubclass(cls *RClass) object.Value {
+	rng := &object.Range{Lo: object.NilV, Hi: object.NilV}
+	o := &RObject{class: cls, ivars: map[string]object.Value{}, builtin: rng}
+	r.register(o)
+	r.readRangeFields(rng)
+	return o
 }
 
 func (r *mReader) readStruct() object.Value {
 	className := r.readSymbol()
-	cls := r.vm.marshalClass(className)
+	cls := r.vm.marshalPathClass(className)
 	// The 'S' container carries both Struct and Data (Ruby 3.2+ immutable value)
 	// instances, whose members are stored the same way; memberDefNames resolves
 	// either layout. A Data loads as a frozen instance, matching MRI's immutability
@@ -1484,7 +1572,7 @@ func (r *mReader) readUserMarshal() object.Value {
 		rat.R.SetFrac(marshalBigInt(arr.Elems[0]), marshalBigInt(arr.Elems[1]))
 		return rat
 	}
-	cls := r.vm.marshalClass(className)
+	cls := r.vm.marshalPathClass(className)
 	o := &RObject{class: cls, ivars: map[string]object.Value{}}
 	r.register(o)
 	val := r.readValue()
@@ -1526,7 +1614,7 @@ func (r *mReader) readUserDef(hasIvars bool) object.Value {
 	for _, iv := range ivars {
 		r.applyIvar(str, iv.name, iv.val)
 	}
-	cls := r.vm.marshalClass(className)
+	cls := r.vm.marshalPathClass(className)
 	return r.register(r.vm.send(cls, "_load", []object.Value{str}, nil))
 }
 
@@ -1538,7 +1626,7 @@ func (r *mReader) readUserDef(hasIvars bool) object.Value {
 // raises TypeError without consuming it.
 func (r *mReader) readUserData() object.Value {
 	name := r.readSymbol()
-	cls := r.vm.marshalClass(name)
+	cls := r.vm.marshalPathClass(name)
 	o := &RObject{class: cls, ivars: map[string]object.Value{}}
 	// MRI separates the two failures by the ALLOCATED object's type: not a T_DATA
 	// is "dump format error" (ArgumentError), a T_DATA without #_load_data is a
@@ -1668,6 +1756,18 @@ func (vm *VM) marshalClass(name string) *RClass {
 	cls, ok := cur.(*RClass)
 	if !ok {
 		raise("ArgumentError", "undefined class/module %s", name)
+	}
+	return cls
+}
+
+// marshalPathClass is MRI's path2class (marshal.c): the name must resolve to a
+// Class, not a Module. Every container that instantiates its named class ('o',
+// 'S', 'u', 'U', 'C', 'd') goes through it — a module there would yield an
+// instance with no method table to dispatch through.
+func (vm *VM) marshalPathClass(name string) *RClass {
+	cls := vm.marshalClass(name)
+	if cls.isModule {
+		raise("ArgumentError", "%s does not refer to class", name)
 	}
 	return cls
 }

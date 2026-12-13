@@ -105,3 +105,111 @@ def kw(**k) = k; p kw(**o)`, "[A, H, Hash]\n[1, 2]\n{a: 1}\n"},
 		})
 	}
 }
+
+// TestSubclassFreshResultClass covers the methods whose FRESH result MRI
+// builds with rb_str_dup / rb_hash_dup (so it keeps the receiver's subclass),
+// enumerators that must hand back the subclass instance, conversions that
+// must accept a subclass, frozen-receiver refusals, and Marshal of a Range
+// subclass. Every expected value was verified byte-for-byte against MRI Ruby
+// 4.0.5 through scripts/conformance/rubyspec/cmd/oracle.
+func TestSubclassFreshResultClass(t *testing.T) {
+	cases := []struct{ name, src, want string }{
+		{"s_uminus", `x = -S.new("a"); p [x.class, x.frozen?, x]`, "[S, true, \"a\"]\n"},
+		{"s_uminus_frozen_same", `s = S.new("a").freeze; p (-s).equal?(s)`, "true\n"},
+		{"s_dedup", `p S.new("a").dedup.class`, "S\n"},
+		{"s_encode", `p S.new("a").encode("UTF-16LE").class`, "S\n"},
+		{"s_b_base", `p S.new("a").b.class`, "String\n"},
+		{"s_plus_base", `p (S.new("a") + "b").class`, "String\n"},
+		{"h_compact", `p H[a: nil, b: 1].compact.then { [_1.class, _1] }`, "[H, {b: 1}]\n"},
+		{"h_merge", `p H[a: 1].merge({b: 2}).class`, "H\n"},
+		{"h_invert_base", `p H[a: 1].invert.class`, "Hash\n"},
+		{"a_each_with_index_enum", `a = A[1, 2]; r = a.each.with_index { }; p [r.class, r.equal?(a)]`, "[A, true]\n"},
+		{"h_each_with_index_enum", `h = H[a: 1]; r = h.each.with_index { }; p [r.class, r.equal?(h)]`, "[H, true]\n"},
+		{"s_each_char_enum", `s = S.new("ab"); r = s.each_char.with_index { }; p [r.class, r.equal?(s)]`, "[S, true]\n"},
+		{"kernel_hash_empty_a", `p [Hash(A[]), Hash([])]`, "[{}, {}]\n"},
+		{"format_named_h", `p format("%{a}", H[a: 1])`, "\"1\"\n"},
+		{"format_named_to_hash", `o = Object.new; def o.to_hash = H[a: 2]; p format("%{a}", o)`, "\"2\"\n"},
+		{"format_named_to_hash_plain", `o = Object.new; def o.to_hash = {a: 3}; p format("%{a}", o)`, "\"3\"\n"},
+		{"format_named_bad", `begin; format("%{a}", Object.new); rescue ArgumentError => e; p e.message; end`, "\"one hash required\"\n"},
+		{"ivar_assign_frozen", `f = Object.new.freeze
+begin; f.instance_eval { @x = 1 }; rescue => e; p e.class; end
+p f.instance_variable_get(:@x)`, "FrozenError\nnil\n"},
+		{"ivar_assign_frozen_method", `class C; def set = @x = 1; end
+c = C.new.freeze; begin; c.set; rescue => e; p e.class; end`, "FrozenError\n"},
+		{"extend_frozen", `f = Object.new.freeze; begin; f.extend(Comparable); rescue => e; p e.class; end; p f.singleton_class.include?(Comparable)`, "FrozenError\nfalse\n"},
+		{"extend_frozen_type_first", `f = Object.new.freeze; begin; f.extend(1); rescue => e; p e.class; end`, "TypeError\n"},
+		{"marshal_r", `p Marshal.dump(R.new(1, 2))`, "\"\\x04\\bo:\\x06R\\b:\\texclF:\\nbegini\\x06:\\bendi\\a\"\n"},
+		{"marshal_r_load", `l = Marshal.load(Marshal.dump(R.new(1, 2))); p [l.class, l, l.frozen?]`, "[R, 1..2, false]\n"},
+		{"marshal_r_ivar", `r = R.new(1, 3, true); r.instance_variable_set(:@tag, :x); p Marshal.dump(r)`,
+			"\"\\x04\\bIo:\\x06R\\b:\\texclT:\\nbegini\\x06:\\bendi\\b\\x06:\\t@tag:\\x06x\"\n"},
+		{"marshal_r_ivar_load", `r = R.new(1, 3, true); r.instance_variable_set(:@tag, :x)
+l = Marshal.load(Marshal.dump(r)); p [l.class, l, l.instance_variable_get(:@tag)]`, "[R, 1...3, :x]\n"},
+		{"marshal_r_shared", `r = R.new(1, 2); a = Marshal.load(Marshal.dump([r, r])); p a[0].equal?(a[1])`, "true\n"},
+		{"marshal_range_plain", `p Marshal.dump(1..2)`, "\"\\x04\\bo:\\nRange\\b:\\texclF:\\nbegini\\x06:\\bendi\\a\"\n"},
+		// singleton_class_of: nil/true extend their special singleton class,
+		// the immediates have none (TypeError before any frozen check).
+		{"extend_nil", `m = Module.new { def em; :em; end }; p nil.extend(m).em`, ":em\n"},
+		{"extend_immediates", `[5, :s, 1.5, 10**40].each { |v| begin; v.extend(Comparable); rescue => e; p [e.class, e.message]; end }`,
+			"[TypeError, \"can't define singleton\"]\n[TypeError, \"can't define singleton\"]\n[TypeError, \"can't define singleton\"]\n[TypeError, \"can't define singleton\"]\n"},
+		{"regexp_dup_unfrozen", `r = /ab/; d = r.dup; p [r.frozen?, d.frozen?, d.equal?(r), r.clone.frozen?]`, "[true, false, false, true]\n"},
+		{"format_named_basicobject", `o = BasicObject.new; def o.to_hash; {a: 1}; end; p(format("%<a>s", o))`, "\"1\"\n"},
+		// #998 review: Marshal of an EMPTY Range subclass (no fields) used to
+		// panic; MRI leaves nil..nil unfrozen and skips range_init.
+		{"marshal_r_empty", `x = Marshal.load("\x04\bo:\x06R\x00"); p [x.begin, x.end, x.frozen?, x.class]`, "[nil, nil, false, R]\n"},
+		{"marshal_range_empty", `x = Marshal.load("\x04\bo:\nRange\x00"); p [x.begin, x.end, x]`, "[nil, nil, nil..nil]\n"},
+		{"marshal_r_bad_value", `begin; Marshal.load("\x04\bo:\x06R\b:\texclF:\nbegini\x06:\bend:\x06x"); rescue => e; p [e.class, e.message]; end`,
+			"[ArgumentError, \"bad value for range\"]\n"},
+		{"marshal_r_extra_field", `x = Marshal.load("\x04\bo:\x06R\t:\texclF:\nbegini\x06:\bendi\a:\a@zi\x06"); p [x, x.instance_variables]`, "[1..2, []]\n"},
+		// No excl: range_init never runs, begin/end are dropped, nil..nil stays.
+		{"marshal_r_no_excl", `x = Marshal.load("\x04\bo:\nRange\a:\nbegini\x06:\bendi\a"); p [x, x.frozen?]
+class R2 < Range; end
+y = Marshal.load("\x04\bo:\aR2\a:\nbegini\x06:\bendi\a"); p [y, y.class]`, "[nil..nil, false]\n[nil..nil, R2]\n"},
+		// path2class: a Module where a class is required is refused by every
+		// container type ('o', 'S', 'C', 'u', 'U', 'd'), never a panic.
+		{"marshal_module_refused", `module MM; end
+[["o", "\x04\bo:\aMM\x00"], ["C", "\x04\bC:\aMM\"\x00"], ["S", "\x04\bS:\aMM\x00"], ["u", "\x04\bu:\aMM\x00"], ["U", "\x04\bU:\aMM0"], ["d", "\x04\bd:\aMM0"]].each do |k, s|
+  begin; Marshal.load(s); rescue => e; p [k, e.class, e.message]; end
+end`, "[\"o\", ArgumentError, \"MM does not refer to class\"]\n[\"C\", ArgumentError, \"MM does not refer to class\"]\n[\"S\", ArgumentError, \"MM does not refer to class\"]\n[\"u\", ArgumentError, \"MM does not refer to class\"]\n[\"U\", ArgumentError, \"MM does not refer to class\"]\n[\"d\", ArgumentError, \"MM does not refer to class\"]\n"},
+		// An interned String (fstring) has no singleton class at all.
+		{"fstring_singleton_refused", `m = Module.new
+[-> { (-"zz").extend(m) }, -> { (-"zy").singleton_class }, -> { (-"zx").define_singleton_method(:q) { 1 } }].each do |f|
+  begin; f.call; rescue => e; p [e.class, e.message]; end
+end
+begin; "b".dup.freeze.extend(m); rescue => e; p e.class; end`, "[TypeError, \"can't define singleton\"]\n[TypeError, \"can't define singleton\"]\n[TypeError, \"can't define singleton\"]\nFrozenError\n"},
+		{"h_merge_compact_ivars", `h = H[a: 1]; h.instance_variable_set(:@t, 1); h.instance_variable_set(:@u, 2)
+p [h.merge({}).instance_variables, h.compact.instance_variables]`, "[[:@t, :@u], [:@t, :@u]]\n"},
+		{"format_to_hash_bad", `class TBad; def to_hash = 5; end
+begin; format("%{a}", TBad.new); rescue => e; p [e.class, e.message]; end`, "[TypeError, \"can't convert TBad to Hash (TBad#to_hash gives Integer)\"]\n"},
+		{"range_first_n_beginless", `begin; (..3).first(2); rescue => e; p [e.class, e.message]; end`, "[RangeError, \"cannot get the first element of beginless range\"]\n"},
+		// TYPE_UCLASS over a Range keeps range_loader's freeze (MRI never dumps
+		// this form itself; a Range subclass dumps as 'o').
+		{"marshal_uclass_range_frozen", `x = Marshal.load("\x04\bC:\x06Ro:\nRange\b:\texclF:\nbegini\x06:\bendi\a"); p [x.class, x, x.frozen?]
+y = Marshal.load("\x04\bC:\x06Ro:\nRange\x07:\nbegini\x06:\bendi\a"); p [y, y.frozen?]`, "[R, 1..2, true]\n[nil..nil, false]\n"},
+		// Marshal's extmod path is rb_extend_object: it runs before freeze: true
+		// freezes the object, and it fires no `extended` hook.
+		{"marshal_extended_freeze", `module EM; def em; :em; end; end
+module EH; def self.extended(o); $hk = true; end; end
+o = Object.new.extend(EM); o.instance_variable_set(:@a, "s")
+l = Marshal.load(Marshal.dump(o), freeze: true)
+p [l.frozen?, l.em, l.instance_variable_get(:@a).frozen?]
+d = Marshal.dump(Object.new.extend(EH)); $hk = false; Marshal.load(d); p $hk`, "[true, :em, true]\nfalse\n"},
+		{"marshal_extended_immediate", `module EI; end
+["\x04\be:\aEIi\x06", "\x04\be:\aEI:\x06s", "\x04\be:\aEI0"].each do |s|
+  begin; v = Marshal.load(s); p [v, v.singleton_class.include?(EI)]; rescue => e; p [e.class, e.message]; end
+end`, "[TypeError, \"can't define singleton\"]\n[TypeError, \"can't define singleton\"]\n[nil, true]\n"},
+		{"extend_no_args", `begin; Object.new.extend; rescue => e; p [e.class, e.message]; end`,
+			"[ArgumentError, \"wrong number of arguments (given 0, expected 1+)\"]\n"},
+		{"extend_hook_and_class", `module XH; def self.extended(o); $xo = o; end; def xh; :xh; end; end
+class XC; end; XC.extend(XH); p [$xo, XC.xh, true.extend(XH).xh]`, "[XC, :xh, :xh]\n"},
+		{"range_each_float_endless", `begin; (1.5..).each { break }; rescue => e; p e.message; end
+begin; (1.5..).take(2); rescue => e; p e.message; end`, "\"can't iterate from Float\"\n\"can't iterate from Float\"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := subclassSelfPrelude + tc.src
+			if got := eval(t, src); got != tc.want {
+				t.Errorf("src=%q\n got=%q\nwant=%q", tc.src, got, tc.want)
+			}
+		})
+	}
+}
